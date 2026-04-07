@@ -1,0 +1,174 @@
+Build and run a full-stack AI-powered RAG (Retrieval-Augmented Generation) web application called "DocuMind AI".
+
+## 🌐 Project Overview:
+
+This app allows users to upload documents (PDF, TXT) and ask questions based on the content. It must be fully functional and runnable inside Replit.
+
+---
+
+## 🧠 Core Architecture:
+
+### Backend (Node.js + Express):
+
+* Create a `/server` folder
+* Use Express server running on port 3000
+* Enable CORS for frontend communication
+
+### Required Dependencies:
+
+* express
+* cors
+* multer
+* pdf-parse
+* dotenv
+* langchain
+* @langchain/community
+* @langchain/textsplitters
+* faiss-node
+* @xenova/transformers
+* @langchain/groq
+
+---
+
+## 🧠 RAG Pipeline (IMPORTANT):
+
+### Document Upload:
+
+* Accept PDF/TXT file via multer
+* Extract text using pdf-parse
+
+### Chunking:
+
+* Use RecursiveCharacterTextSplitter
+* chunkSize: 700
+* chunkOverlap: 100
+
+### Embeddings:
+
+* Use local embeddings via @xenova/transformers
+* Model: all-MiniLM-L6-v2
+
+### Vector Storage:
+
+* Store embeddings in FAISS
+* Save index per document in `/server/vectorstore/<documentId>`
+
+### Retrieval:
+
+* Convert query to embedding
+* Retrieve top 4 similar chunks
+
+### LLM:
+
+* Use Groq API with model: llama-3.1-8b-instant
+* Read GROQ_API_KEY from environment variables
+
+### Prompt:
+
+You are an AI assistant.
+Answer ONLY using the provided context.
+If the answer is not in the context, say "I don't know".
+
+Context:
+{retrieved_chunks}
+
+Question:
+{question}
+
+---
+
+## ⚙️ API Endpoints:
+
+### POST /upload
+
+* Upload file
+* Process and store embeddings
+* Return documentId
+
+### POST /ask
+
+* Input: { question, documentId }
+* Retrieve relevant chunks
+* Generate answer using Groq
+* Return:
+  {
+  answer: "...",
+  sources: [...]
+  }
+
+### GET /documents
+
+* Return list of uploaded documents
+
+---
+
+## 🎨 Frontend (React):
+
+### Pages:
+
+1. Dashboard:
+
+   * Upload document
+   * List uploaded documents
+
+2. Chat Page:
+
+   * Select document
+   * Chat interface (like ChatGPT)
+   * Display answers + sources
+
+---
+
+## ⚡ UX Features:
+
+* Show loading spinner while processing
+* Show “Thinking…” during response
+* Auto-scroll chat
+
+---
+
+## 🔐 Security:
+
+* Use .env for GROQ_API_KEY
+* Do NOT expose API keys in frontend
+
+---
+
+## 🚀 Replit Setup:
+
+* Ensure backend runs automatically
+* Use a single command to start both frontend and backend
+* Configure ports properly so frontend can call backend
+
+---
+
+## 🎯 Goal:
+
+* Fully working RAG system inside Replit
+* Clean code and modular structure
+* Ready for demo and portfolio use
+
+Ensure everything installs, runs, and works without manual fixes.
+connect firebase database to this web app
+
+here is the firestore database configuration... // Import the functions you need from the SDKs you need
+import { initializeApp } from "firebase/app";
+import { getAnalytics } from "firebase/analytics";
+// TODO: Add SDKs for Firebase products that you want to use
+// https://firebase.google.com/docs/web/setup#available-libraries
+
+// Your web app's Firebase configuration
+// For Firebase JS SDK v7.20.0 and later, measurementId is optional
+const firebaseConfig = {
+  apiKey: "AIzaSyCSYKRysGoONXWscj7FKykiQ-bq1A8v8ok",
+  authDomain: "raag-d6c8c.firebaseapp.com",
+  projectId: "raag-d6c8c",
+  storageBucket: "raag-d6c8c.firebasestorage.app",
+  messagingSenderId: "836984230735",
+  appId: "1:836984230735:web:37ec595591e207a9dd2b3a",
+  measurementId: "G-MP9S725R1X"
+};
+
+// Initialize Firebase
+const app = initializeApp(firebaseConfig);
+const analytics = getAnalytics(app);
