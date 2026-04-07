@@ -4,7 +4,7 @@ import { ChatGroq } from "@langchain/groq";
 import { db, documentsTable, chatMessagesTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { AskQuestionBody } from "@workspace/api-zod";
-import { loadVectorStore, retrieveTopK, embedQuery } from "../lib/rag.js";
+import { loadVectorStore, retrieveTopK } from "../lib/rag.js";
 import { logger } from "../lib/logger.js";
 
 const router = Router();
@@ -46,9 +46,7 @@ router.post("/ask", async (req: Request, res: Response) => {
   }
 
   try {
-    const queryEmbedding = await embedQuery(question);
-    const topChunks = retrieveTopK(store, queryEmbedding, 4);
-
+    const topChunks = retrieveTopK(store, question, 4);
     const context = topChunks.join("\n\n---\n\n");
 
     const prompt = `You are an AI assistant. Answer ONLY using the provided context. If the answer is not in the context, say "I don't know based on the provided document."

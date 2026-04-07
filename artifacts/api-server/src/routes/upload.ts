@@ -6,10 +6,10 @@ import { v4 as uuidv4 } from "uuid";
 import { createRequire } from "module";
 const require = createRequire(import.meta.url);
 const pdfParse = require("pdf-parse") as (buffer: Buffer) => Promise<{ text: string }>;
-import { db } from "@workspace/db";
-import { documentsTable } from "@workspace/db";
+import { db, documentsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
-import { embedTexts, saveVectorStore, chunkText } from "../lib/rag.js";
+import { buildAndSaveIndex, chunkText } from "../lib/rag.js";
+import { logger } from "../lib/logger.js";
 
 const router = Router();
 
@@ -47,12 +47,13 @@ router.post("/upload", upload.single("file"), async (req: Request, res: Response
 
   const documentId = uuidv4();
   const filePath = req.file.path;
+  const mimetype = req.file.mimetype;
 
   await db.insert(documentsTable).values({
     id: documentId,
     name: req.file.originalname,
     size: req.file.size,
-    mimeType: req.file.mimetype,
+    mimeType: mimetype,
     chunkCount: 0,
     status: "processing",
   });
@@ -63,7 +64,7 @@ router.post("/upload", upload.single("file"), async (req: Request, res: Response
     try {
       let text = "";
 
-      if (req.file!.mimetype === "application/pdf") {
+      if (mimetype === "application/pdf") {
         const buffer = fs.readFileSync(filePath);
         const parsed = await pdfParse(buffer);
         text = parsed.text;
@@ -71,16 +72,21 @@ router.post("/upload", upload.single("file"), async (req: Request, res: Response
         text = fs.readFileSync(filePath, "utf-8");
       }
 
-      const chunks = chunkText(text, 700, 100);
+      if (!text.trim()) {
+        throw new Error("Document appears to be empty or could not be parsed");
+      }
 
-      const embeddings = await embedTexts(chunks);
-      saveVectorStore(documentId, chunks, embeddings);
+      const chunks = chunkText(text, 700, 100);
+      buildAndSaveIndex(documentId, chunks);
 
       await db
         .update(documentsTable)
         .set({ status: "ready", chunkCount: chunks.length })
         .where(eq(documentsTable.id, documentId));
+
+      logger.info({ documentId, chunkCount: chunks.length }, "Document indexed successfully");
     } catch (err) {
+      logger.error({ err, documentId }, "Failed to process document");
       await db
         .update(documentsTable)
         .set({ status: "error" })

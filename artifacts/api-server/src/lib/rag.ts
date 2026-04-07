@@ -1,82 +1,7 @@
 import fs from "fs";
 import path from "path";
-import { Groq } from "groq-sdk";
 
 const VECTORSTORE_DIR = path.resolve(process.cwd(), "vectorstore");
-
-const groqClient = new Groq({ apiKey: process.env.GROQ_API_KEY });
-
-export async function embedTexts(texts: string[]): Promise<number[][]> {
-  const embeddings: number[][] = [];
-  for (const text of texts) {
-    const response = await groqClient.embeddings.create({
-      model: "nomic-embed-text-v1_5",
-      input: text.slice(0, 8192),
-    });
-    embeddings.push(response.data[0].embedding);
-  }
-  return embeddings;
-}
-
-export async function embedQuery(query: string): Promise<number[]> {
-  const response = await groqClient.embeddings.create({
-    model: "nomic-embed-text-v1_5",
-    input: query.slice(0, 8192),
-  });
-  return response.data[0].embedding;
-}
-
-function cosineSimilarity(a: number[], b: number[]): number {
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
-  }
-  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
-}
-
-interface VectorStore {
-  chunks: string[];
-  embeddings: number[][];
-}
-
-export function getVectorStorePath(documentId: string): string {
-  return path.join(VECTORSTORE_DIR, `${documentId}.json`);
-}
-
-export function saveVectorStore(documentId: string, chunks: string[], embeddings: number[][]): void {
-  if (!fs.existsSync(VECTORSTORE_DIR)) {
-    fs.mkdirSync(VECTORSTORE_DIR, { recursive: true });
-  }
-  const store: VectorStore = { chunks, embeddings };
-  fs.writeFileSync(getVectorStorePath(documentId), JSON.stringify(store));
-}
-
-export function loadVectorStore(documentId: string): VectorStore | null {
-  const storePath = getVectorStorePath(documentId);
-  if (!fs.existsSync(storePath)) return null;
-  const data = fs.readFileSync(storePath, "utf-8");
-  return JSON.parse(data) as VectorStore;
-}
-
-export function deleteVectorStore(documentId: string): void {
-  const storePath = getVectorStorePath(documentId);
-  if (fs.existsSync(storePath)) {
-    fs.unlinkSync(storePath);
-  }
-}
-
-export function retrieveTopK(store: VectorStore, queryEmbedding: number[], k = 4): string[] {
-  const similarities = store.embeddings.map((emb, idx) => ({
-    score: cosineSimilarity(emb, queryEmbedding),
-    chunk: store.chunks[idx],
-  }));
-  similarities.sort((a, b) => b.score - a.score);
-  return similarities.slice(0, k).map((s) => s.chunk);
-}
 
 export function chunkText(text: string, chunkSize = 700, chunkOverlap = 100): string[] {
   const chunks: string[] = [];
@@ -88,4 +13,109 @@ export function chunkText(text: string, chunkSize = 700, chunkOverlap = 100): st
     start = end - chunkOverlap;
   }
   return chunks;
+}
+
+// --- TF-IDF Retrieval (no embedding API needed) ---
+
+function tokenize(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length > 1);
+}
+
+function termFrequency(tokens: string[], term: string): number {
+  const count = tokens.filter((t) => t === term).length;
+  return count / tokens.length;
+}
+
+function buildIdf(chunks: string[]): Map<string, number> {
+  const idf = new Map<string, number>();
+  const N = chunks.length;
+  const tokenizedChunks = chunks.map(tokenize);
+
+  const termDocCount = new Map<string, number>();
+  for (const tokens of tokenizedChunks) {
+    const unique = new Set(tokens);
+    for (const term of unique) {
+      termDocCount.set(term, (termDocCount.get(term) ?? 0) + 1);
+    }
+  }
+
+  for (const [term, df] of termDocCount.entries()) {
+    idf.set(term, Math.log((N - df + 0.5) / (df + 0.5) + 1));
+  }
+  return idf;
+}
+
+function bm25Score(
+  queryTokens: string[],
+  docTokens: string[],
+  idf: Map<string, number>,
+  k1 = 1.5,
+  b = 0.75,
+  avgdl = 150
+): number {
+  const dl = docTokens.length;
+  let score = 0;
+  for (const term of queryTokens) {
+    const tf = docTokens.filter((t) => t === term).length;
+    if (tf === 0) continue;
+    const idfVal = idf.get(term) ?? 0;
+    const numerator = tf * (k1 + 1);
+    const denominator = tf + k1 * (1 - b + b * (dl / avgdl));
+    score += idfVal * (numerator / denominator);
+  }
+  return score;
+}
+
+interface VectorStore {
+  chunks: string[];
+  tokenizedChunks: string[][];
+  idf: Record<string, number>;
+  avgdl: number;
+}
+
+export function getVectorStorePath(documentId: string): string {
+  return path.join(VECTORSTORE_DIR, `${documentId}.json`);
+}
+
+export function buildAndSaveIndex(documentId: string, chunks: string[]): void {
+  if (!fs.existsSync(VECTORSTORE_DIR)) {
+    fs.mkdirSync(VECTORSTORE_DIR, { recursive: true });
+  }
+  const tokenizedChunks = chunks.map(tokenize);
+  const idfMap = buildIdf(chunks);
+  const idf: Record<string, number> = {};
+  for (const [k, v] of idfMap.entries()) idf[k] = v;
+  const avgdl = tokenizedChunks.reduce((s, t) => s + t.length, 0) / tokenizedChunks.length;
+
+  const store: VectorStore = { chunks, tokenizedChunks, idf, avgdl };
+  fs.writeFileSync(getVectorStorePath(documentId), JSON.stringify(store));
+}
+
+export function loadVectorStore(documentId: string): VectorStore | null {
+  const storePath = getVectorStorePath(documentId);
+  if (!fs.existsSync(storePath)) return null;
+  return JSON.parse(fs.readFileSync(storePath, "utf-8")) as VectorStore;
+}
+
+export function deleteVectorStore(documentId: string): void {
+  const storePath = getVectorStorePath(documentId);
+  if (fs.existsSync(storePath)) fs.unlinkSync(storePath);
+}
+
+export function retrieveTopK(store: VectorStore, query: string, k = 4): string[] {
+  const queryTokens = tokenize(query);
+  const idfMap = new Map(Object.entries(store.idf));
+  const avgdl = store.avgdl;
+
+  const scores = store.tokenizedChunks.map((docTokens, idx) => ({
+    score: bm25Score(queryTokens, docTokens, idfMap, 1.5, 0.75, avgdl),
+    chunk: store.chunks[idx],
+  }));
+
+  scores.sort((a, b) => b.score - a.score);
+  return scores.slice(0, k).map((s) => s.chunk);
 }
