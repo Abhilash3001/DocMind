@@ -1,8 +1,8 @@
-# Workspace
+# DocuMind AI Workspace
 
 ## Overview
 
-pnpm workspace monorepo using TypeScript. Each package manages its own dependencies.
+Full-stack AI-powered RAG (Retrieval-Augmented Generation) web application. Users upload PDF/TXT documents and ask questions about their content using AI.
 
 ## Stack
 
@@ -16,6 +16,26 @@ pnpm workspace monorepo using TypeScript. Each package manages its own dependenc
 - **API codegen**: Orval (from OpenAPI spec)
 - **Build**: esbuild (CJS bundle)
 
+## Architecture
+
+### Frontend (`artifacts/documind`)
+- React + Vite + Tailwind CSS
+- Pages: Dashboard (`/`) and Chat (`/chat/:documentId`)
+- Firebase analytics integrated
+- `react-dropzone` for file uploads
+
+### Backend (`artifacts/api-server`)
+- Express 5 API server
+- RAG pipeline with Groq embeddings (`nomic-embed-text-v1_5`)
+- Groq LLM (`llama-3.1-8b-instant`) for answer generation
+- FAISS-style JSON vector store (stored in `vectorstore/` dir)
+- PDF parsing via `pdf-parse`
+- Firebase admin SDK available
+
+### Database (`lib/db`)
+- `documents` table: tracks uploaded files and processing status
+- `chat_messages` table: stores Q&A history per document
+
 ## Key Commands
 
 - `pnpm run typecheck` — full typecheck across all packages
@@ -24,4 +44,20 @@ pnpm workspace monorepo using TypeScript. Each package manages its own dependenc
 - `pnpm --filter @workspace/db run push` — push DB schema changes (dev only)
 - `pnpm --filter @workspace/api-server run dev` — run API server locally
 
-See the `pnpm-workspace` skill for workspace structure, TypeScript setup, and package details.
+## API Endpoints
+
+- `POST /api/upload` — Upload PDF/TXT, starts async embedding pipeline
+- `GET /api/documents` — List all uploaded documents
+- `GET /api/documents/:id` — Get a single document
+- `DELETE /api/documents/:id` — Delete document and vector store
+- `POST /api/ask` — Ask a question about a document
+- `GET /api/documents/:id/history` — Get chat history for a document
+
+## Environment Variables Required
+
+- `GROQ_API_KEY` — Groq API key for embeddings + LLM
+
+## Firebase Config
+
+Project: `raag-d6c8c`
+Connected for analytics tracking.

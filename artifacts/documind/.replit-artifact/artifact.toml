@@ -1,0 +1,31 @@
+kind = "web"
+previewPath = "/"
+title = "DocuMind AI"
+version = "1.0.0"
+id = "artifacts/documind"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 22864
+
+[services.development]
+run = "pnpm --filter @workspace/documind run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/documind", "run", "build" ]
+publicDir = "artifacts/documind/dist/public"
+serve = "static"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "22864"
+BASE_PATH = "/"

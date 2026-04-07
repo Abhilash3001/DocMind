@@ -72,6 +72,9 @@ onlyBuiltDependencies:
   - esbuild
   - msw
   - unrs-resolver
+  - faiss-node
+  - protobufjs
+  - '@firebase/util'
 
 overrides:
   # replit uses linux-x64 only, we can exclude all other platforms
