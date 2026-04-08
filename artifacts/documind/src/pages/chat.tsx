@@ -2,32 +2,29 @@ import { useEffect, useState, useRef } from 'react';
 import { useRoute, Link } from 'wouter';
 import {
   ArrowLeft, Send, FileText, Database, CornerDownLeft,
-  AlertCircle, Bot, User, Loader2, BarChart2, MessageSquare, X
+  AlertCircle, Bot, User, Loader2, BarChart2, MessageSquare, X,
 } from 'lucide-react';
 import {
   BarChart, Bar, LineChart, Line, PieChart, Pie, Cell,
-  XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer
+  XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
 } from 'recharts';
-import {
-  useGetDocument, getGetDocumentQueryKey,
-  useGetChatHistory, getGetChatHistoryQueryKey,
-  useAskQuestion
-} from '@workspace/api-client-react';
-import { useQueryClient } from '@tanstack/react-query';
-
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
-  Accordion,
-  AccordionContent,
-  AccordionItem,
-  AccordionTrigger,
+  Accordion, AccordionContent, AccordionItem, AccordionTrigger,
 } from '@/components/ui/accordion';
 import { useToast } from '@/hooks/use-toast';
 import { analytics } from '@/lib/firebase';
 import { logEvent } from 'firebase/analytics';
+import {
+  subscribeDocument,
+  subscribeMessages,
+  saveMessage,
+  type FirestoreDocument,
+  type FirestoreMessage,
+} from '@/lib/firestore';
 
 const CHART_COLORS = ['#6366f1', '#8b5cf6', '#06b6d4', '#10b981', '#f59e0b', '#ef4444', '#ec4899'];
 
@@ -53,7 +50,7 @@ function parseChartData(text: string): { cleanText: string; chartData: ChartData
 function ChartRenderer({ data }: { data: ChartData }) {
   const chartData = data.labels.map((label, i) => {
     const point: Record<string, string | number> = { name: label };
-    data.datasets.forEach(ds => { point[ds.label] = ds.data[i] ?? 0; });
+    data.datasets.forEach((ds) => { point[ds.label] = ds.data[i] ?? 0; });
     return point;
   });
 
@@ -68,9 +65,7 @@ function ChartRenderer({ data }: { data: ChartData }) {
         <ResponsiveContainer width="100%" height={220}>
           <PieChart>
             <Pie data={pieData} dataKey="value" nameKey="name" cx="50%" cy="50%" outerRadius={80} label={({ name, percent }) => `${name} ${(percent * 100).toFixed(0)}%`}>
-              {pieData.map((_, index) => (
-                <Cell key={index} fill={CHART_COLORS[index % CHART_COLORS.length]} />
-              ))}
+              {pieData.map((_, index) => <Cell key={index} fill={CHART_COLORS[index % CHART_COLORS.length]} />)}
             </Pie>
             <Tooltip contentStyle={{ backgroundColor: 'hsl(var(--card))', border: '1px solid hsl(var(--border))', borderRadius: '8px', fontSize: '12px' }} />
             <Legend wrapperStyle={{ fontSize: '11px' }} />
@@ -138,62 +133,73 @@ export default function ChatPage() {
   const [, params] = useRoute('/chat/:documentId');
   const documentId = params?.documentId || '';
   const { toast } = useToast();
-  const queryClient = useQueryClient();
 
+  const [document, setDocument] = useState<FirestoreDocument | null | undefined>(undefined);
+  const [messages, setMessages] = useState<FirestoreMessage[]>([]);
+  const [isLoadingDoc, setIsLoadingDoc] = useState(true);
+  const [isLoadingHistory, setIsLoadingHistory] = useState(true);
+  const [isSending, setIsSending] = useState(false);
   const [input, setInput] = useState('');
   const [chartMode, setChartMode] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
-    if (analytics) {
-      logEvent(analytics, 'page_view', { page_path: `/chat/${documentId}` });
-    }
+    if (analytics) logEvent(analytics, 'page_view', { page_path: `/chat/${documentId}` });
   }, [documentId]);
 
-  const { data: document, isLoading: isLoadingDoc } = useGetDocument(documentId, {
-    query: { enabled: !!documentId, queryKey: getGetDocumentQueryKey(documentId) }
-  });
-
-  const { data: chatHistory, isLoading: isLoadingHistory } = useGetChatHistory(documentId, {
-    query: { enabled: !!documentId, queryKey: getGetChatHistoryQueryKey(documentId) }
-  });
-
-  const askQuestionMutation = useAskQuestion();
-
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  };
+  useEffect(() => {
+    if (!documentId) return;
+    const unsub = subscribeDocument(documentId, (doc) => {
+      setDocument(doc);
+      setIsLoadingDoc(false);
+    });
+    return unsub;
+  }, [documentId]);
 
   useEffect(() => {
-    scrollToBottom();
-  }, [chatHistory, askQuestionMutation.isPending]);
+    if (!documentId) return;
+    const unsub = subscribeMessages(documentId, (msgs) => {
+      setMessages(msgs);
+      setIsLoadingHistory(false);
+    });
+    return unsub;
+  }, [documentId]);
 
-  const handleSend = () => {
-    if (!input.trim() || !documentId) return;
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, isSending]);
+
+  const handleSend = async () => {
+    if (!input.trim() || !documentId || isSending) return;
 
     const questionText = input.trim();
     const finalQuestion = chartMode ? questionText + CHART_SYSTEM_SUFFIX : questionText;
     setInput('');
+    setIsSending(true);
+    setTimeout(() => inputRef.current?.focus(), 10);
 
-    setTimeout(() => { inputRef.current?.focus(); }, 10);
+    try {
+      const res = await fetch(`${import.meta.env.BASE_URL}api/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: finalQuestion, documentId }),
+      });
 
-    askQuestionMutation.mutate(
-      { data: { question: finalQuestion, documentId } },
-      {
-        onSuccess: () => {
-          queryClient.invalidateQueries({ queryKey: getGetChatHistoryQueryKey(documentId) });
-        },
-        onError: () => {
-          toast({
-            variant: "destructive",
-            title: "Error",
-            description: "Failed to get an answer. Please try again.",
-          });
-          setInput(questionText);
-        }
-      }
-    );
+      if (!res.ok) throw new Error('Failed to get answer');
+      const data = await res.json() as { answer: string; sources: string[] };
+
+      await saveMessage(documentId, {
+        question: finalQuestion,
+        answer: data.answer,
+        sources: data.sources ?? [],
+      });
+    } catch {
+      toast({ variant: 'destructive', title: 'Error', description: 'Failed to get an answer. Please try again.' });
+      setInput(questionText);
+    } finally {
+      setIsSending(false);
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -205,13 +211,10 @@ export default function ChatPage() {
 
   return (
     <div className="flex flex-col h-screen max-h-[100dvh] bg-background text-foreground dark">
-      {/* Header */}
       <header className="shrink-0 h-14 border-b border-border bg-card/50 flex items-center px-4 justify-between">
         <div className="flex items-center gap-3 overflow-hidden">
           <Button variant="ghost" size="icon" asChild className="shrink-0 -ml-2 text-muted-foreground">
-            <Link href="/">
-              <ArrowLeft className="h-5 w-5" />
-            </Link>
+            <Link href="/"><ArrowLeft className="h-5 w-5" /></Link>
           </Button>
           <div className="h-6 w-px bg-border shrink-0" />
           {isLoadingDoc ? (
@@ -233,7 +236,6 @@ export default function ChatPage() {
           )}
         </div>
 
-        {/* Chart mode badge in header */}
         {chartMode && (
           <div className="flex items-center gap-1.5 bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 rounded-full px-3 py-1 text-xs font-medium">
             <BarChart2 className="h-3.5 w-3.5" />
@@ -245,7 +247,6 @@ export default function ChatPage() {
         )}
       </header>
 
-      {/* Chat Area */}
       <main className="flex-1 overflow-y-auto bg-background/50 flex flex-col">
         <div className="flex-1 container max-w-3xl mx-auto w-full px-4 py-6">
           {isLoadingHistory ? (
@@ -253,7 +254,7 @@ export default function ChatPage() {
               <Skeleton className="h-24 w-3/4 ml-auto rounded-2xl rounded-tr-sm" />
               <Skeleton className="h-32 w-3/4 rounded-2xl rounded-tl-sm" />
             </div>
-          ) : chatHistory?.length === 0 ? (
+          ) : messages.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center space-y-4 my-12">
               <div className="bg-accent/50 p-6 rounded-full">
                 <Database className="h-10 w-10 text-primary/60" />
@@ -271,12 +272,11 @@ export default function ChatPage() {
             </div>
           ) : (
             <div className="space-y-8 pb-4">
-              {chatHistory?.map((msg) => {
+              {messages.map((msg) => {
                 const displayQuestion = msg.question.replace(CHART_SYSTEM_SUFFIX, '').trim();
                 const { cleanText, chartData } = parseChartData(msg.answer);
                 return (
                   <div key={msg.id} className="space-y-6">
-                    {/* User Question */}
                     <div className="flex gap-4 justify-end">
                       <div className="bg-primary text-primary-foreground px-5 py-3.5 rounded-2xl rounded-tr-sm max-w-[85%] text-sm shadow-sm">
                         <p className="whitespace-pre-wrap">{displayQuestion}</p>
@@ -286,7 +286,6 @@ export default function ChatPage() {
                       </div>
                     </div>
 
-                    {/* AI Answer */}
                     <div className="flex gap-4">
                       <div className="shrink-0 bg-primary/10 h-8 w-8 rounded-full flex items-center justify-center mt-1 border border-primary/20">
                         <Bot className="h-4 w-4 text-primary" />
@@ -295,11 +294,7 @@ export default function ChatPage() {
                         <div className="bg-card border border-border px-5 py-4 rounded-2xl rounded-tl-sm text-sm shadow-sm text-card-foreground">
                           <p className="whitespace-pre-wrap leading-relaxed">{cleanText}</p>
                         </div>
-
-                        {/* Chart */}
                         {chartData && <ChartRenderer data={chartData} />}
-
-                        {/* Sources Accordion */}
                         {msg.sources && msg.sources.length > 0 && (
                           <div className="pl-1">
                             <Accordion type="single" collapsible className="w-full">
@@ -332,8 +327,7 @@ export default function ChatPage() {
                 );
               })}
 
-              {/* Thinking Indicator */}
-              {askQuestionMutation.isPending && (
+              {isSending && (
                 <div className="flex gap-4">
                   <div className="shrink-0 bg-primary/10 h-8 w-8 rounded-full flex items-center justify-center mt-1 border border-primary/20">
                     <Bot className="h-4 w-4 text-primary" />
@@ -357,13 +351,10 @@ export default function ChatPage() {
         </div>
       </main>
 
-      {/* Input Area */}
       <footer className="shrink-0 p-4 bg-card/80 border-t border-border backdrop-blur supports-[backdrop-filter]:bg-card/60">
         <div className="container max-w-3xl mx-auto">
-          {/* Toolbar */}
           <div className="flex items-center gap-2 mb-2">
             <button
-              data-testid="toggle-chart-mode"
               onClick={() => setChartMode((v) => !v)}
               disabled={document?.status !== 'ready'}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-all ${
@@ -372,7 +363,7 @@ export default function ChatPage() {
                   : 'bg-accent/50 text-muted-foreground border-border hover:bg-accent hover:text-foreground'
               } disabled:opacity-40 disabled:cursor-not-allowed`}
             >
-              {chartMode ? <BarChart2 className="h-3.5 w-3.5" /> : <BarChart2 className="h-3.5 w-3.5" />}
+              <BarChart2 className="h-3.5 w-3.5" />
               Chart
             </button>
             <button
@@ -394,30 +385,24 @@ export default function ChatPage() {
             )}
           </div>
 
-          {/* Input */}
           <div className="relative flex items-end shadow-sm">
             <Textarea
               ref={inputRef}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder={chartMode ? "Ask about numbers, stats, or comparisons..." : "Ask a question about this document..."}
+              placeholder={chartMode ? 'Ask about numbers, stats, or comparisons...' : 'Ask a question about this document...'}
               className="min-h-[56px] w-full resize-none bg-background pr-14 py-4 rounded-xl text-sm border-border focus-visible:ring-1 focus-visible:ring-primary/50"
               rows={1}
-              disabled={askQuestionMutation.isPending || document?.status !== 'ready'}
+              disabled={isSending || document?.status !== 'ready'}
             />
             <Button
               size="icon"
-              data-testid="button-send"
               className="absolute right-2 bottom-2 h-10 w-10 rounded-lg shrink-0"
               onClick={handleSend}
-              disabled={!input.trim() || askQuestionMutation.isPending || document?.status !== 'ready'}
+              disabled={!input.trim() || isSending || document?.status !== 'ready'}
             >
-              {askQuestionMutation.isPending ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Send className="h-4 w-4" />
-              )}
+              {isSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
             </Button>
           </div>
 
@@ -432,7 +417,7 @@ export default function ChatPage() {
             </p>
           )}
           <p className="text-[10px] text-center text-muted-foreground mt-2 font-medium tracking-wide">
-            AI responses are generated based on document context only.
+            AI responses are generated based on document context only · Stored in Firestore
           </p>
         </div>
       </footer>

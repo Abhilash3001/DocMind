@@ -1,98 +1,147 @@
-import { useEffect } from 'react';
+import { useEffect, useState, useRef, useCallback } from 'react';
 import { Link, useLocation } from 'wouter';
 import { format } from 'date-fns';
-import { FileText, Trash2, ArrowRight, AlertCircle, Clock, CheckCircle2, FileArchive, Activity } from 'lucide-react';
-import { useQueryClient } from '@tanstack/react-query';
-import { useListDocuments, useDeleteDocument, getListDocumentsQueryKey, useHealthCheck } from '@workspace/api-client-react';
+import {
+  FileText, Trash2, ArrowRight, AlertCircle, Clock,
+  CheckCircle2, FileArchive, Activity, Loader2,
+} from 'lucide-react';
 import { FileUpload } from '@/components/ui/file-upload';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useToast } from '@/hooks/use-toast';
 import { analytics } from '@/lib/firebase';
 import { logEvent } from 'firebase/analytics';
+import {
+  subscribeDocuments,
+  saveDocument,
+  updateDocumentStatus,
+  deleteFirestoreDocument,
+  type FirestoreDocument,
+} from '@/lib/firestore';
 
 function formatBytes(bytes: number, decimals = 2) {
   if (!+bytes) return '0 Bytes';
   const k = 1024;
   const dm = decimals < 0 ? 0 : decimals;
-  const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB'];
+  const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
   const i = Math.floor(Math.log(bytes) / Math.log(k));
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
 }
 
 export default function Dashboard() {
-  const queryClient = useQueryClient();
   const { toast } = useToast();
   const [, setLocation] = useLocation();
+  const [documents, setDocuments] = useState<FirestoreDocument[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const pollingTimers = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map());
 
   useEffect(() => {
-    if (analytics) {
-      logEvent(analytics, 'page_view', { page_path: '/' });
-    }
+    if (analytics) logEvent(analytics, 'page_view', { page_path: '/' });
   }, []);
 
-  const { data: documents, isLoading: isLoadingDocs } = useListDocuments();
-  const { data: health } = useHealthCheck();
-  
-  const deleteDocMutation = useDeleteDocument();
+  useEffect(() => {
+    const unsub = subscribeDocuments((docs) => {
+      setDocuments(docs);
+      setIsLoading(false);
+    });
+    return unsub;
+  }, []);
+
+  const startPollingStatus = useCallback((documentId: string) => {
+    if (pollingTimers.current.has(documentId)) return;
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch(`${import.meta.env.BASE_URL}api/documents/${documentId}`);
+        if (!res.ok) return;
+        const data = await res.json() as { status: string; chunkCount: number };
+        if (data.status === 'ready' || data.status === 'error') {
+          clearInterval(timer);
+          pollingTimers.current.delete(documentId);
+          await updateDocumentStatus(
+            documentId,
+            data.status as 'ready' | 'error',
+            data.chunkCount
+          );
+        }
+      } catch {
+        // silently retry
+      }
+    }, 1500);
+    pollingTimers.current.set(documentId, timer);
+  }, []);
+
+  useEffect(() => {
+    documents.forEach((doc) => {
+      if (doc.status === 'processing') startPollingStatus(doc.id);
+    });
+  }, [documents, startPollingStatus]);
+
+  useEffect(() => {
+    const timers = pollingTimers.current;
+    return () => { timers.forEach(clearInterval); };
+  }, []);
 
   const handleUpload = async (file: File) => {
     const formData = new FormData();
     formData.append('file', file);
-    
+
     try {
-      const response = await fetch(`${import.meta.env.BASE_URL}api/upload`, { 
-        method: 'POST', 
-        body: formData 
+      const response = await fetch(`${import.meta.env.BASE_URL}api/upload`, {
+        method: 'POST',
+        body: formData,
       });
-      
-      if (!response.ok) {
-        throw new Error('Upload failed');
-      }
-      
-      await response.json();
-      queryClient.invalidateQueries({ queryKey: getListDocumentsQueryKey() });
+      if (!response.ok) throw new Error('Upload failed');
+      const { documentId } = await response.json() as { documentId: string };
+
+      await saveDocument({
+        id: documentId,
+        name: file.name,
+        size: file.size,
+        mimeType: file.type,
+        uploadedAt: new Date().toISOString(),
+        status: 'processing',
+        chunkCount: 0,
+      });
+
+      startPollingStatus(documentId);
+
       toast({
-        title: "Document uploaded",
-        description: `${file.name} has been uploaded and is processing.`,
+        title: 'Document uploaded',
+        description: `${file.name} is being processed.`,
       });
-    } catch (error) {
+    } catch {
       toast({
-        variant: "destructive",
-        title: "Upload failed",
-        description: "There was a problem uploading your document.",
+        variant: 'destructive',
+        title: 'Upload failed',
+        description: 'There was a problem uploading your document.',
       });
-      throw error; // Re-throw for the FileUpload component to catch
+      throw new Error('Upload failed');
     }
   };
 
   const handleDelete = async (id: string, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    
-    deleteDocMutation.mutate({ documentId: id }, {
-      onSuccess: () => {
-        queryClient.invalidateQueries({ queryKey: getListDocumentsQueryKey() });
-        toast({
-          title: "Document deleted",
-          description: "The document has been removed.",
-        });
-      },
-      onError: () => {
-        toast({
-          variant: "destructive",
-          title: "Delete failed",
-          description: "Could not delete the document.",
-        });
-      }
-    });
+    setDeletingId(id);
+    try {
+      await fetch(`${import.meta.env.BASE_URL}api/documents/${id}`, { method: 'DELETE' });
+      await deleteFirestoreDocument(id);
+      const timer = pollingTimers.current.get(id);
+      if (timer) { clearInterval(timer); pollingTimers.current.delete(id); }
+      toast({ title: 'Document deleted', description: 'The document has been removed.' });
+    } catch {
+      toast({ variant: 'destructive', title: 'Delete failed', description: 'Could not delete the document.' });
+    } finally {
+      setDeletingId(null);
+    }
   };
 
-  const totalDocs = documents?.length || 0;
-  const readyDocs = documents?.filter(d => d.status === 'ready').length || 0;
-  const totalChunks = documents?.reduce((acc, doc) => acc + (doc.chunkCount || 0), 0) || 0;
+  const totalDocs = documents.length;
+  const readyDocs = documents.filter((d) => d.status === 'ready').length;
+  const totalChunks = documents.reduce((acc, doc) => acc + (doc.chunkCount || 0), 0);
 
   return (
     <div className="min-h-screen bg-background text-foreground flex flex-col dark">
@@ -104,14 +153,10 @@ export default function Dashboard() {
             </div>
             <h1 className="text-xl font-semibold tracking-tight">DocuMind AI</h1>
           </div>
-          <div className="flex items-center gap-4">
-            {health && (
-              <Badge variant="outline" className="gap-1.5 font-normal">
-                <div className="h-2 w-2 rounded-full bg-green-500" />
-                System {health.status}
-              </Badge>
-            )}
-          </div>
+          <Badge variant="outline" className="gap-1.5 font-normal">
+            <div className="h-2 w-2 rounded-full bg-orange-400" />
+            Firebase
+          </Badge>
         </div>
       </header>
 
@@ -123,7 +168,9 @@ export default function Dashboard() {
               <FileText className="h-4 w-4 text-muted-foreground" />
             </CardHeader>
             <CardContent>
-              <div className="text-2xl font-bold">{isLoadingDocs ? <Skeleton className="h-8 w-16" /> : totalDocs}</div>
+              <div className="text-2xl font-bold">
+                {isLoading ? <Skeleton className="h-8 w-16" /> : totalDocs}
+              </div>
             </CardContent>
           </Card>
           <Card className="bg-card shadow-sm border-border/50">
@@ -132,7 +179,9 @@ export default function Dashboard() {
               <CheckCircle2 className="h-4 w-4 text-muted-foreground" />
             </CardHeader>
             <CardContent>
-              <div className="text-2xl font-bold">{isLoadingDocs ? <Skeleton className="h-8 w-16" /> : readyDocs}</div>
+              <div className="text-2xl font-bold">
+                {isLoading ? <Skeleton className="h-8 w-16" /> : readyDocs}
+              </div>
             </CardContent>
           </Card>
           <Card className="bg-card shadow-sm border-border/50">
@@ -141,7 +190,9 @@ export default function Dashboard() {
               <Activity className="h-4 w-4 text-muted-foreground" />
             </CardHeader>
             <CardContent>
-              <div className="text-2xl font-bold">{isLoadingDocs ? <Skeleton className="h-8 w-16" /> : totalChunks}</div>
+              <div className="text-2xl font-bold">
+                {isLoading ? <Skeleton className="h-8 w-16" /> : totalChunks}
+              </div>
             </CardContent>
           </Card>
         </div>
@@ -157,16 +208,14 @@ export default function Dashboard() {
         <section>
           <div className="mb-6">
             <h2 className="text-lg font-semibold mb-1">Your Knowledge Base</h2>
-            <p className="text-sm text-muted-foreground">Documents available for retrieval and chat</p>
+            <p className="text-sm text-muted-foreground">Documents stored in Firestore — available for retrieval and chat</p>
           </div>
 
-          {isLoadingDocs ? (
+          {isLoading ? (
             <div className="space-y-3">
-              {[1, 2, 3].map(i => (
-                <Skeleton key={i} className="h-20 w-full rounded-xl" />
-              ))}
+              {[1, 2, 3].map((i) => <Skeleton key={i} className="h-20 w-full rounded-xl" />)}
             </div>
-          ) : documents?.length === 0 ? (
+          ) : documents.length === 0 ? (
             <div className="text-center py-12 border-2 border-dashed rounded-xl border-border bg-accent/20">
               <FileText className="mx-auto h-12 w-12 text-muted-foreground/50 mb-3" />
               <h3 className="text-base font-medium">No documents yet</h3>
@@ -174,14 +223,14 @@ export default function Dashboard() {
             </div>
           ) : (
             <div className="space-y-3">
-              {documents?.map(doc => (
+              {documents.map((doc) => (
                 <Link key={doc.id} href={`/chat/${doc.id}`}>
-                  <Card className="group cursor-pointer hover:border-primary/50 transition-all shadow-sm hover:shadow-md hover-elevate">
+                  <Card className="group cursor-pointer hover:border-primary/50 transition-all shadow-sm hover:shadow-md">
                     <div className="p-4 flex items-center gap-4">
                       <div className="bg-primary/10 p-3 rounded-lg">
                         <FileText className="h-5 w-5 text-primary" />
                       </div>
-                      
+
                       <div className="flex-1 min-w-0">
                         <h3 className="text-base font-medium truncate mb-1 group-hover:text-primary transition-colors">
                           {doc.name}
@@ -214,14 +263,16 @@ export default function Dashboard() {
                         )}
 
                         <div className="flex items-center gap-2">
-                          <Button 
-                            variant="ghost" 
+                          <Button
+                            variant="ghost"
                             size="icon"
                             className="opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground hover:text-destructive hover:bg-destructive/10"
                             onClick={(e) => handleDelete(doc.id, e)}
-                            disabled={deleteDocMutation.isPending}
+                            disabled={deletingId === doc.id}
                           >
-                            <Trash2 className="h-4 w-4" />
+                            {deletingId === doc.id
+                              ? <Loader2 className="h-4 w-4 animate-spin" />
+                              : <Trash2 className="h-4 w-4" />}
                           </Button>
                           <Button variant="ghost" size="icon" className="text-muted-foreground">
                             <ArrowRight className="h-4 w-4" />
