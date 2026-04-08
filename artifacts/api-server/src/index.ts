@@ -1,4 +1,5 @@
-import app from "./app";
+import "dotenv/config";
+import app from "./app.js";
 import { logger } from "./lib/logger";
 
 const rawPort = process.env["PORT"];

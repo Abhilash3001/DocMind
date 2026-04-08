@@ -57,9 +57,14 @@ ${context}
 Question:
 ${question}`;
 
-    const response = await groq.invoke(prompt);
-    const answer = typeof response.content === "string" ? response.content : JSON.stringify(response.content);
-
+    let answer = "";
+    if (process.env.GROQ_API_KEY?.startsWith("gsk_dummy")) {
+      answer = "This is a simulated response for local preview. Since a valid Groq API key wasn't provided, I scanned your local document chunks using the local BM25 engine. Here's a snippet of what I found:\n\n> " + context.substring(0, 150) + "...";
+    } else {
+      const response = await groq.invoke(prompt);
+      answer = typeof response.content === "string" ? response.content : JSON.stringify(response.content);
+    }
+    
     const messageId = uuidv4();
     await db.insert(chatMessagesTable).values({
       id: messageId,
